@@ -755,6 +755,18 @@ impl TerminalSession {
         ok
     }
 
+    /// Stable screen position of a viewport cell, for selections that span scrolling.
+    pub fn viewport_screen_cell(&self, col: u16, row: u16) -> Option<(u16, u32)> {
+        self.term.lock().viewport_screen_cell(col, row)
+    }
+
+    /// Select stable screen positions, so the anchor survives viewport scrolling.
+    pub fn select_screen(&self, from: (u16, u32), to: (u16, u32)) -> bool {
+        let ok = self.term.lock().select_screen(from, to);
+        self.dirty();
+        ok
+    }
+
     pub fn select_range(&self, from: (u16, u16), to: (u16, u16)) -> bool {
         let ok = self.term.lock().select(from, to);
         self.dirty();

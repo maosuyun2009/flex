@@ -468,8 +468,8 @@ impl Composition {
 
 /// A press that may become a text selection.
 struct Selecting {
-    /// The cell the press landed on, the anchor of the selection.
-    from: (u16, u16),
+    /// Stable screen position of the press, unaffected by viewport scrolling.
+    anchor: (u16, u32),
     /// Where the pointer was, in pixels, to tell a drag from a click.
     pressed: gpui::Point<gpui::Pixels>,
     /// Whether it has moved far enough to be a drag.
@@ -1234,17 +1234,26 @@ impl TerminalView {
         pressed: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let Some(anchor) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.viewport_screen_cell(at.0, at.1))
+        else {
+            return;
+        };
         self.selecting = Some(Selecting {
-            from: at,
+            anchor,
             pressed,
             dragging: false,
         });
         cx.notify();
     }
 
-    fn extend_selection(&mut self, from: (u16, u16), to: (u16, u16), cx: &mut Context<Self>) {
+    fn extend_selection(&mut self, anchor: (u16, u32), to: (u16, u16), cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
-            session.select_range(from, to);
+            if let Some(end) = session.viewport_screen_cell(to.0, to.1) {
+                session.select_screen(anchor, end);
+            }
         }
         cx.notify();
     }
@@ -1255,26 +1264,35 @@ impl TerminalView {
         let Some(selecting) = &mut self.selecting else {
             return;
         };
-        let from = selecting.from;
+        let anchor = selecting.anchor;
         if !selecting.dragging {
             if !is_drag(selecting.pressed, at) {
                 return;
             }
             self.selected = false;
             if std::env::var_os("FLEX_DEBUG").is_some() {
-                eprintln!("[mouse] drag starts from={from:?} at={at:?}");
+                eprintln!("[mouse] drag starts from={anchor:?} at={at:?}");
             }
             selecting.dragging = true;
             if let Some(session) = &self.session {
                 session.clear_selection();
-                session.select_range(from, from);
+                session.select_screen(anchor, anchor);
             }
         }
         let (origin, metrics) = *self.geometry.lock().unwrap();
-        let to = TerminalView::cell_at(origin, metrics, at);
-        if to != from {
-            self.extend_selection(from, to, cx);
+        let rows = self.frame.rows.max(1);
+        let cols = self.frame.cols.max(1);
+        // Keep the anchor fixed in history and scroll when the pointer leaves
+        // the pane, so one drag can copy more than a screenful.
+        if f32::from(at.y) < f32::from(origin.y) {
+            self.scroll_rows(-1, cx);
+        } else if f32::from(at.y) > f32::from(origin.y + px(metrics.cell_h as f32 * rows as f32)) {
+            self.scroll_rows(1, cx);
         }
+        let (mut col, mut row) = TerminalView::cell_at(origin, metrics, at);
+        col = col.min(cols - 1);
+        row = row.min(rows - 1);
+        self.extend_selection(anchor, (col, row), cx);
     }
 
     /// Drop a selection that nothing is holding down any more.

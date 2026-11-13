@@ -11,7 +11,7 @@ use libghostty_vt::render::{CellIterator, CursorVisualStyle, RenderState, RowIte
 use libghostty_vt::screen::CellWide;
 use libghostty_vt::selection::{FormatOptions, Selection, SelectLineOptions, SelectWordOptions};
 use libghostty_vt::style::{Palette, RgbColor, StyleColor};
-use libghostty_vt::terminal::{Mode, Point, PointCoordinate, ScrollViewport};
+use libghostty_vt::terminal::{Mode, Point, PointCoordinate, PointSpace, ScrollViewport};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -396,16 +396,32 @@ impl Terminal {
     }
 
     fn viewport(col: u16, row: u16) -> Point {
-        Point::Viewport(PointCoordinate { x: col, y: row as u32 })
+        Point::Viewport(PointCoordinate { x: col, y: u32::from(row) })
+    }
+
+    /// A viewport cell's stable position in the whole screen (including scrollback).
+    pub fn viewport_screen_cell(&self, col: u16, row: u16) -> Option<(u16, u32)> {
+        let grid = self.raw.grid_ref(Self::viewport(col, row)).ok()?;
+        self.raw.point_from_grid_ref(&grid, PointSpace::Screen).ok().flatten().map(|p| (p.x, p.y))
+    }
+
+    /// Select two stable screen positions, so scrolling neither moves nor clears the anchor.
+    pub fn select_screen(&mut self, from: (u16, u32), to: (u16, u32)) -> bool {
+        let (Ok(a), Ok(b)) = (
+            self.raw.grid_ref(Point::Screen(PointCoordinate { x: from.0, y: from.1 })),
+            self.raw.grid_ref(Point::Screen(PointCoordinate { x: to.0, y: to.1 })),
+        ) else {
+            return false;
+        };
+        self.raw.set_selection(Some(&Selection::new(a, b, false))).is_ok()
     }
 
     /// Select from one viewport cell to another (inclusive).
     pub fn select(&mut self, from: (u16, u16), to: (u16, u16)) -> bool {
-        let (Ok(a), Ok(b)) = (self.raw.grid_ref(Self::viewport(from.0, from.1)), self.raw.grid_ref(Self::viewport(to.0, to.1))) else {
+        let (Some(a), Some(b)) = (self.viewport_screen_cell(from.0, from.1), self.viewport_screen_cell(to.0, to.1)) else {
             return false;
         };
-        let sel = Selection::new(a, b, false);
-        self.raw.set_selection(Some(&sel)).is_ok()
+        self.select_screen(a, b)
     }
 
     /// Select the word under a viewport cell (double-tap).
@@ -793,7 +809,23 @@ mod tests {
     }
 
     #[test]
-    fn selection_and_scrollback() {
+    fn dragging_above_the_viewport_selects_history_that_stays_selected() {
+        let mut term = Terminal::new(20, 4);
+        for i in 0..20 { term.write_vt(format!("row{i:02}\r\n").as_bytes()); }
+        term.scroll_to_bottom();
+        let anchor = term.viewport_screen_cell(2, 3).expect("anchor");
+        // Scroll up while the button is held; the original row is now history.
+        term.scroll(-5);
+        let end = term.viewport_screen_cell(8, 1).expect("end");
+        assert!(term.select_screen(anchor, end));
+        let selected = term.selection_text().unwrap_or_default();
+        assert!(selected.contains("row15") && selected.contains("row14"), "drag across scroll lost text: {selected:?}");
+        term.scroll(-4);
+        assert_eq!(term.selection_text().as_deref(), Some(selected.as_str()), "viewport scroll changed a completed selection");
+    }
+
+    #[test]
+    fn select_uses_the_viewport_not_the_terminal_cursor() {
         let mut t = Terminal::new(10, 3);
         for i in 0..20 {
             t.write_vt(format!("line{i}\r\n").as_bytes());
