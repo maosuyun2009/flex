@@ -277,6 +277,12 @@ pub enum Event {
     HostsChanged { payload: Value },
     KeymapChanged { payload: Value },
     ClientRequest(EventBody),
+    /// The server could not send one event because it was too large. Its
+    /// changes are unknown, so the client has to fetch them again.
+    EventDropped {
+        event_type: String,
+        session_id: Option<String>,
+    },
     Other(EventBody),
 }
 
@@ -312,7 +318,16 @@ impl Event {
             "session_moved" => Event::SessionMoved { session_id: s("session_id") },
             "hosts_changed" => Event::HostsChanged { payload: body.payload },
             "keymap_changed" => Event::KeymapChanged { payload: body.payload },
-            "client_perform_requested" | "client_call_requested" => Event::ClientRequest(body),
+            // A prompt is a request like any other: the client answers it, or
+            // declines with `not_supported` so the asking action is not left
+            // waiting for its timeout.
+            "client_perform_requested" | "client_call_requested" | "client_prompt_requested" => {
+                Event::ClientRequest(body)
+            }
+            "event_dropped" => Event::EventDropped {
+                event_type: s("event_type"),
+                session_id: p.get("session_id").and_then(Value::as_str).map(str::to_owned),
+            },
             "session_event" => {
                 let session_id = s("session_id");
                 match p.get("event").and_then(|e| serde_json::from_value::<EventBody>(e.clone()).ok()) {
@@ -388,6 +403,40 @@ mod tests {
             let event = Event::decode(EventBody { kind: kind.into(), payload: payload.clone() });
             assert_eq!(event, Event::ClientRequest(EventBody { kind: kind.into(), payload }));
         }
+    }
+
+    #[test]
+    fn the_client_announces_the_newest_revision_it_parses() {
+        assert!(crate::API_REVISION >= 18, "API_REVISION must track the server's methods and events");
+    }
+
+    #[test]
+    fn prompts_reach_the_client_as_requests_it_can_decline() {
+        let payload = json!({"call_id": "7", "prompt": {"kind": "input", "title": "Name"}, "timeout_ms": 1000});
+        assert_eq!(
+            Event::decode(EventBody { kind: "client_prompt_requested".into(), payload: payload.clone() }),
+            Event::ClientRequest(EventBody { kind: "client_prompt_requested".into(), payload })
+        );
+    }
+
+    #[test]
+    fn a_dropped_event_says_what_has_to_be_fetched_again() {
+        let event = Event::decode(EventBody {
+            kind: "event_dropped".into(),
+            payload: json!({"event_type": "session_view_changed", "session_id": "s", "size": 42}),
+        });
+        assert_eq!(
+            event,
+            Event::EventDropped { event_type: "session_view_changed".into(), session_id: Some("s".into()) }
+        );
+    }
+
+    #[test]
+    fn a_large_clipboard_copy_keeps_the_id_that_reads_its_text() {
+        assert_eq!(
+            TerminalEvent::parse("clipboard_written", &json!({"id": 9, "bytes": 4096})),
+            TerminalEvent::Clipboard { text: None, id: Some(9) }
+        );
     }
 
     #[test]

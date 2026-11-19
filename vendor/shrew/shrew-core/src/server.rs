@@ -559,6 +559,25 @@ impl ServerEntry {
         });
     }
 
+    /// Read a clipboard copy the event could not carry, in offset order.
+    fn read_clipboard(self: Arc<Self>, conn: Connection, session_id: String, block_id: String, id: u64) {
+        tokio::spawn(async move {
+            let mut text = String::new();
+            loop {
+                let args = json!({"id": id, "offset": text.len() as u64});
+                let Ok(reply) = conn.terminal(&session_id, &block_id, "clipboard_read", args).await else { return };
+                let Some(data) = reply.get("data").and_then(Value::as_str) else { return };
+                text.push_str(data);
+                if reply.get("eof").and_then(Value::as_bool).unwrap_or(true) {
+                    break;
+                }
+            }
+            if let Some(term) = self.terminals.lock().get(&block_id).and_then(|w| w.upgrade()) {
+                term.on_clipboard(text);
+            }
+        });
+    }
+
     fn refresh_view(self: Arc<Self>, conn: Connection, session_id: String, sink: Arc<dyn Sink>) {
         tokio::spawn(async move {
             if let Ok((_, view)) = conn.view(&session_id).await {
@@ -669,6 +688,29 @@ impl ServerEntry {
             Event::HostsChanged { payload } => {
                 sink.invalidate(CacheInvalidation { server_id: self.id(), kind: "hosts_changed".into(), payload })
             }
+            // The event that would have carried a change never arrived, so the
+            // cached copy of whatever it described is unusable: fetch it again.
+            Event::EventDropped { event_type, session_id } => {
+                let resync = |kind: &str, payload: Value| {
+                    sink.invalidate(CacheInvalidation { server_id: self.id(), kind: kind.into(), payload })
+                };
+                match session_id {
+                    Some(session_id) if self.model.lock().sessions.contains_key(&session_id) => {
+                        self.refresh_view(conn.clone(), session_id, sink.clone());
+                    }
+                    Some(_) => {}
+                    None => match event_type.as_str() {
+                        "hosts_changed" => resync("hosts_changed", json!({})),
+                        "keymap_changed" => resync("keymap_changed", json!({})),
+                        _ => {
+                            let sessions: Vec<String> = self.model.lock().sessions.keys().cloned().collect();
+                            for session_id in sessions {
+                                self.clone().refresh_view(conn.clone(), session_id, sink.clone());
+                            }
+                        }
+                    },
+                }
+            }
             _ => {}
         }
     }
@@ -721,6 +763,11 @@ impl ServerEntry {
                 sink.changed();
             }
             SessionEvent::Block { block_id, creator, event } if creator.is_empty() || creator == shrew_proto::TERMINAL_CREATOR => {
+                // A copy too large for the event names its stored text by id.
+                if let TerminalEvent::Clipboard { text: None, id: Some(id) } = &event {
+                    self.read_clipboard(conn.clone(), session_id, block_id, *id);
+                    return;
+                }
                 self.apply_block(session_id, block_id, event, sink)
             }
             _ => {}

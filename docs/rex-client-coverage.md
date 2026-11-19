@@ -6,7 +6,8 @@
 - Upstream shrew source: `9cfc45ff91ab1d2283f7514f8a5d0096a0d68690`.
 - Original tests: Rex `1b6654811346488b696ded8f3c7e6701c57242f1`, API revision 10.
 - File-transfer tests: Rex `aa2db1b21261b479a550559fb70e2c3a66c07ba2`, API revision 13.
-- Client now negotiates revision 8–13. Older servers can reject newer methods;
+- Current protocol check: Rex `de27ab5d318089d0e7fff41ae256969c6db16dbd`, API revision 18.
+- Client now negotiates revision 8–18. Older servers can reject newer methods;
   their errors must remain visible rather than silently using local-only state.
 - Local SDK patches and license: `vendor/shrew/`.
 
@@ -16,6 +17,7 @@
 | --- | --- |
 | Existing correctness bugs | Server-scoped session selection/deletion, persistent client labels, split direction, authoritative window/block navigation, retained float restore geometry, per-server caches |
 | Search/input | Search IME/paste routing, canceled-search late commit guard, named-key filtering, overlapping matches, bounded/deduplicated page scanning |
+| Latest-revision events | `client_prompt_requested` is answered with `not_supported` instead of being ignored, so a `rex.ui` prompt closes instead of waiting for its timeout; `event_dropped` refetches the session view (or hosts/keymap) it could not describe; a `clipboard_written` too large for its event is read back with `clipboard_read` |
 | Keyboard | Server default registration, logical sequences, forwarding prefix metadata, key modes, once/exclusive/blocked behavior, actual press/repeat/release, FIFO server actions |
 | Mouse | Ordered mouse press/release/move/drag and wheel; Shift bypass for local selection |
 | Terminal lifecycle | Visible connection/exit status, stop input/stream tasks on view release, server-confirmed ownership, explicit request/take/release |
@@ -82,3 +84,11 @@ validated by these headless checks.
 - Server theme following, remote selection/URL event metadata and per-session
   attach/detach controls are not full parity features in this iteration. They
   must not be described as covered merely because basic terminal streaming works.
+- Prompts are declined, not shown: the walkthrough/`rex.ui` question has no local
+  input or picker yet, so the action sees no answer. Only one client can answer a
+  prompt, so another app that can show it still does.
+- API revision 16 additions beyond that are unused: `com.superlogical.terminal.ports`
+  (listening-port discovery, `ports_changed`) and the `com.superlogical.tunnel`
+  creator (`dial`/`listen`, `tunnel.info`, `connection_requested`). A tunnel block
+  relays nothing here, so it is shown as an unsupported-creator placeholder like
+  any other creator without a renderer.
