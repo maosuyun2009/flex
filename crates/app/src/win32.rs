@@ -27,8 +27,9 @@ mod imp {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FlashWindowEx, GetForegroundWindow, GetWindowThreadProcessId,
-        IsWindowVisible, IsZoomed, SendMessageW, ShowWindowAsync, FLASHWINFO, FLASHW_TIMERNOFG,
-        FLASHW_TRAY, HTCAPTION, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDOWN,
+        IsWindowVisible, IsZoomed, PostMessageW, ShowWindowAsync, FLASHWINFO, FLASHW_TIMERNOFG,
+        FLASHW_TRAY, GetMessagePos, HTCAPTION, SC_MOVE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        WM_SYSCOMMAND,
     };
 
     static FOUND: AtomicIsize = AtomicIsize::new(0);
@@ -60,7 +61,11 @@ mod imp {
         if let Some(hwnd) = hwnd() {
             unsafe {
                 ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                // Let GPUI finish dispatching this mouse event before the native
+                // move loop can run pending UI tasks and borrow the app again.
+                // Post the move directly so GPUI sees no second title-bar press.
+                let command = (SC_MOVE | HTCAPTION) as usize;
+                PostMessageW(hwnd, WM_SYSCOMMAND, command, GetMessagePos() as LPARAM);
             }
         }
     }

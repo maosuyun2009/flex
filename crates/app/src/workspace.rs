@@ -16,7 +16,9 @@ mod files;
 mod model;
 use model::{move_before, tool_layer_request, FloatHints, PendingTool, ServerCache, ToolProgress};
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use async_channel::Receiver;
@@ -352,10 +354,7 @@ pub struct Workspace {
     pending_tool: Option<PendingTool>,
     /// The pane a tool was opened from, dimmed while the tool is up.
     tinted: Option<String>,
-    /// The last press on the title bar, for spotting a double-click. Windows
-    /// would send `WM_NCLBUTTONDBLCLK`, but we hand the press to the shell for
-    /// dragging, which swallows the second click, so it is detected here.
-    title_press: Option<(std::time::Instant, gpui::Point<gpui::Pixels>)>,
+    title_gesture: Rc<TitleGesture>,
     /// Notifications the engine queued: bells, program messages, agents that
     /// stopped. Drained on every reload and shown as toasts.
     /// Where the pane area sits in the window, so a drag can be turned into the
@@ -401,11 +400,6 @@ pub struct Workspace {
     block_details: HashMap<(String, String, String), serde_json::Value>,
     notices: Arc<std::sync::Mutex<Vec<Notification>>>,
     toasts: std::collections::VecDeque<Toast>,
-    /// A press on the title bar with the window not moved yet. The drag only
-    /// starts once the pointer actually moves: handing Windows
-    /// `WM_NCLBUTTONDOWN` on press restores a maximized window the moment the
-    /// pointer twitches, which made double-click-to-restore impossible.
-    title_armed: Option<gpui::Point<gpui::Pixels>>,
     _wake: Option<Task<()>>,
 }
 
@@ -492,8 +486,7 @@ impl Workspace {
             block_details: HashMap::new(),
             notices,
             toasts: std::collections::VecDeque::new(),
-            title_press: None,
-            title_armed: None,
+            title_gesture: Rc::default(),
             _wake: None,
         };
         this.reload(cx);
@@ -3874,21 +3867,6 @@ impl Workspace {
         }
     }
 
-    /// True when this press completes a double-click: same spot, twice, quickly.
-    fn is_double_press(&mut self, at: gpui::Point<gpui::Pixels>) -> bool {
-        const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(450);
-        const SLOP: f32 = 8.0;
-        let now = std::time::Instant::now();
-        let doubled = self.title_press.is_some_and(|(when, then)| {
-            now.duration_since(when) < DOUBLE_CLICK
-                && (f32::from(at.x) - f32::from(then.x)).abs() < SLOP
-                && (f32::from(at.y) - f32::from(then.y)).abs() < SLOP
-        });
-        // Reset after a double so a third click starts a new pair.
-        self.title_press = if doubled { None } else { Some((now, at)) };
-        doubled
-    }
-
     fn drop_tint(&mut self, cx: &mut Context<Self>) {
         self.tinted = None;
         cx.notify();
@@ -5429,51 +5407,6 @@ impl Workspace {
         // across the whole area, before the panes, so it spans the terminal
         // instead of repeating inside every split.
         let mut area = div().relative().flex_1().overflow_hidden();
-        // Armed on the title bar: a movement starts the drag, a release without
-        // movement stays a click.
-        if let Some(start) = self.title_armed {
-            let workspace = cx.entity().downgrade();
-            let mover = workspace.clone();
-            area = area.child(
-                canvas(
-                    |_, _, _| (),
-                    move |_, _, window, _cx| {
-                        let this = mover.clone();
-                        window.on_mouse_event(
-                            move |event: &MouseMoveEvent, _phase, _window, cx| {
-                                if let Some(from) = start.into() {
-                                    let moved = (f32::from(event.position.x) - f32::from(from.x))
-                                        .abs()
-                                        + (f32::from(event.position.y) - f32::from(from.y)).abs();
-                                    if moved > 4.0 {
-                                        let _ = this.update(cx, |me, cx| {
-                                            me.title_armed = None;
-                                            crate::win32::drag();
-                                            cx.notify();
-                                        });
-                                    }
-                                }
-                            },
-                        );
-                        let this = workspace.clone();
-                        window.on_mouse_event(move |event: &MouseUpEvent, _phase, _window, cx| {
-                            if event.button == MouseButton::Left {
-                                let _ = this.update(cx, |me, cx| {
-                                    if me.title_armed.take().is_some() {
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        });
-                    },
-                )
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .size_full(),
-            );
-        }
-
         // Where the area is, in window coordinates: a divider drag ends with a
         // pointer position that has to become a fraction of this box.
         let geometry = self.area_geometry.clone();
@@ -6726,6 +6659,11 @@ impl Render for Workspace {
                     } else { true }
                 }).unwrap_or(true)
             });
+            cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.title_gesture.cancel();
+                }
+            }).detach();
             self.styled = true;
             crate::win32::round_corners();
         }
@@ -6875,6 +6813,8 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 }
             }))
+            // Install before any press, including on the empty and settings pages.
+            .child(self.title_gesture.listeners())
             .child(title_bar)
             .child(body)
             .child(prefix_hint)
@@ -6964,24 +6904,100 @@ fn control(
         .into_any_element()
 }
 
-/// A press on the title bar: drag the window, or, on the second press of a
-/// double-click, maximize or restore it. Windows would send `WM_NCLBUTTONDBLCLK`,
-/// but the first press is handed to the shell for dragging, which swallows the
-/// second, so the pair is spotted here instead.
+// Mouse-up can arrive before the next paint. All listeners share the live
+// gesture so a press never needs a re-render to install its release handler.
+#[derive(Default)]
+struct TitleGesture {
+    start: Cell<Option<Point<Pixels>>>,
+    last_press: Cell<Option<(std::time::Instant, Point<Pixels>)>>,
+}
+
+impl TitleGesture {
+    fn listeners(self: &Rc<Self>) -> AnyElement {
+        let gesture = self.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let down = gesture.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                    // Runs before the title bar can arm a new drag in bubble.
+                    if phase.capture() {
+                        down.pointer_down(event.button);
+                    }
+                });
+                let up = gesture.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                    if phase.capture() && event.button == MouseButton::Left {
+                        up.release();
+                    }
+                });
+                let motion = gesture.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, _| {
+                    if phase.capture() && motion.begin_drag(event.position, event.pressed_button) {
+                        crate::win32::drag();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
+    fn pointer_down(&self, button: MouseButton) {
+        if button != MouseButton::Left || self.start.get().is_some() {
+            self.cancel();
+        }
+    }
+
+    fn release(&self) {
+        self.start.set(None);
+    }
+
+    fn cancel(&self) {
+        self.release();
+        self.last_press.set(None);
+    }
+
+    fn press(&self, at: Point<Pixels>, now: std::time::Instant) -> bool {
+        const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(450);
+        const SLOP: f32 = 8.0;
+        if self.last_press.get().is_some_and(|(when, then)| {
+            now.duration_since(when) < DOUBLE_CLICK
+                && f32::from(at.x - then.x).abs() < SLOP
+                && f32::from(at.y - then.y).abs() < SLOP
+        }) {
+            self.cancel();
+            return true;
+        }
+        self.last_press.set(Some((now, at)));
+        self.start.set(Some(at));
+        false
+    }
+
+    fn begin_drag(&self, at: Point<Pixels>, button: Option<MouseButton>) -> bool {
+        let Some(from) = self.start.get() else { return false };
+        if button != Some(MouseButton::Left) {
+            self.cancel();
+            return false;
+        }
+        if f32::from(at.x - from.x).abs() + f32::from(at.y - from.y).abs() <= 4.0 {
+            return false;
+        }
+        self.cancel();
+        true
+    }
+}
+
 fn title_press(
     this: &mut Workspace,
     event: &MouseDownEvent,
     _: &mut Window,
-    cx: &mut Context<Workspace>,
+    _: &mut Context<Workspace>,
 ) {
-    if this.is_double_press(event.position) {
-        this.title_armed = None;
+    if this.title_gesture.press(event.position, std::time::Instant::now()) {
         crate::win32::toggle_maximize();
-    } else {
-        // Wait for movement before handing the window to the drag loop.
-        this.title_armed = Some(event.position);
     }
-    cx.notify();
 }
 
 /// The most urgent agent state among a window's panes, if any pane reports one.
@@ -7109,6 +7125,61 @@ fn split_hint([x, y, w, h]: [f64; 4]) -> (&'static str, &'static str, f64) {
         ("after", "vertical", y)
     };
     (side, direction, ratio.clamp(0.05, 0.95))
+}
+
+#[cfg(test)]
+mod title_gesture_tests {
+    use super::{MouseButton, TitleGesture, point, px};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn quick_release_before_repaint_does_not_steal_a_selection() {
+        let title = TitleGesture::default();
+        title.press(point(px(20.), px(10.)), Instant::now());
+        title.release();
+        assert!(!title.begin_drag(point(px(40.), px(90.)), Some(MouseButton::Left)));
+    }
+
+    #[test]
+    fn new_press_or_lost_button_disarms_a_missed_release() {
+        let title = TitleGesture::default();
+        let at = point(px(10.), px(10.));
+        let moved = point(px(50.), px(60.));
+        title.press(at, Instant::now());
+        title.pointer_down(MouseButton::Left);
+        assert!(!title.begin_drag(moved, Some(MouseButton::Left)));
+        title.press(at, Instant::now());
+        assert!(!title.begin_drag(moved, None));
+        assert!(!title.begin_drag(moved, Some(MouseButton::Left)));
+    }
+
+    #[test]
+    fn drag_starts_once_and_clears_double_click_history() {
+        let title = TitleGesture::default();
+        let now = Instant::now();
+        let at = point(px(10.), px(10.));
+        let moved = point(px(15.), px(10.));
+        let left = Some(MouseButton::Left);
+        title.press(at, now);
+        assert!(!title.begin_drag(point(px(14.), px(10.)), left));
+        assert!(title.begin_drag(moved, left));
+        assert!(!title.begin_drag(moved, left));
+        assert!(!title.press(at, now));
+    }
+
+    #[test]
+    fn double_click_survives_release_but_not_deactivation() {
+        let title = TitleGesture::default();
+        let now = Instant::now();
+        let at = point(px(20.), px(10.));
+        assert!(!title.press(at, now));
+        title.cancel();
+        assert!(!title.press(at, now));
+        title.release();
+        title.pointer_down(MouseButton::Left);
+        assert!(title.press(at, now + Duration::from_millis(100)));
+        assert!(!title.begin_drag(point(px(50.), px(50.)), Some(MouseButton::Left)));
+    }
 }
 
 #[cfg(test)]
