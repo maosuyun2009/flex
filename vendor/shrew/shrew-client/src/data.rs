@@ -104,9 +104,9 @@ async fn run(
         if *stop.borrow() {
             return;
         }
-        let attempt = match (ticket.take(), &session) {
-            (Some(t), _) => connect(&endpoint, Hand::Hello(t)).await.map(|r| (r, true)),
-            (None, Some((w, n))) => connect(&endpoint, Hand::Resume(w.reconnect_token, *n)).await.map(|r| (r, false)),
+        let hand = match (ticket.take(), &session) {
+            (Some(t), _) => Hand::Hello(t),
+            (None, Some((w, n))) => Hand::Resume(w.reconnect_token, *n),
             (None, None) => {
                 let _ = tx.send(DataEvent::NeedsTicket);
                 tokio::select! {
@@ -116,8 +116,14 @@ async fn run(
             }
         };
 
-        let (mut ws, welcome) = match attempt {
-            Ok(((ws, w), fresh)) => {
+        let fresh = matches!(hand, Hand::Hello(_));
+        let attempt = tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            result = connect(&endpoint, hand) => result,
+        };
+        let mut ws = match attempt {
+            Ok((ws, w)) => {
                 if fresh {
                     splitter = StreamSplitter::new(w.nonce);
                     framer = Some(SnapshotFramer::new());
@@ -129,28 +135,29 @@ async fn run(
                     let _ = tx.send(DataEvent::Resumed);
                 }
                 backoff = Duration::from_millis(250);
-                (ws, w)
-            }
-            Err(ClientError::Handshake(HandshakeError::Rejected(r))) => {
-                tracing::info!("data handshake rejected: {r}");
-                session = None;
-                continue; // asks for a ticket
+                ws
             }
             Err(e) => {
-                tracing::debug!("data connect failed: {e}");
-                if session.is_none() && ticket.is_none() {
-                    continue;
+                if let ClientError::Handshake(HandshakeError::Rejected(reason)) = &e {
+                    tracing::info!("data handshake rejected: {reason}");
+                    session = None;
+                } else {
+                    tracing::debug!("data connect failed: {e}");
                 }
+                // A fresh ticket can arrive immediately. Rate-limit failed HELLOs
+                // as well as RESUMEs before requesting another ticket or SSH process.
                 tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    t = ticket_rx.recv() => if let Some(t) = t { ticket = Some(t); session = None; },
                     _ = stop.changed() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                if let Ok(t) = ticket_rx.try_recv() {
+                    ticket = Some(t);
+                    session = None;
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(5));
                 continue;
             }
         };
-        let _ = welcome;
 
         let outcome = pump(
             &mut ws,
@@ -278,5 +285,36 @@ async fn connect(endpoint: &Endpoint, hand: Hand) -> Result<(Ws, DataWelcome), C
             }
         }
     };
-    tokio::time::timeout(HANDSHAKE_TIMEOUT * 2, fut).await.map_err(|_| ClientError::Timeout)?
+    tokio::time::timeout(endpoint.handshake_budget(HANDSHAKE_TIMEOUT * 2), fut).await.map_err(|_| ClientError::Timeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Instant, timeout};
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_hello_backs_off_even_with_immediate_tickets() {
+        // Reject before spawning OpenSSH so failure takes no simulated time.
+        let (stream, mut events) = DataStream::open(Endpoint::Ssh("-invalid".into()), "first".into());
+        for ms in [250, 500, 1000, 2000, 4000, 5000, 5000] {
+            let start = Instant::now();
+            assert!(matches!(events.recv().await, Some(DataEvent::NeedsTicket)));
+            assert_eq!(start.elapsed(), Duration::from_millis(ms));
+            stream.restart("fresh".into());
+        }
+        tokio::task::yield_now().await;
+        drop(stream);
+        assert!(timeout(Duration::from_millis(10), events.recv()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_cancels_pending_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::parse(&listener.local_addr().unwrap().to_string()).unwrap();
+        let (stream, mut events) = DataStream::open(endpoint, "ticket".into());
+        let (_peer, _) = timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+        drop(stream);
+        assert!(timeout(Duration::from_secs(1), events.recv()).await.unwrap().is_none());
+    }
 }

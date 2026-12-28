@@ -5,6 +5,7 @@ mod connection;
 mod data;
 mod endpoint;
 mod error;
+mod ssh;
 
 pub use bytes::{download_file, upload_file, open_upload_source};
 pub use connection::{

@@ -12,6 +12,9 @@ upstream's workspace.
 
 Local changes:
 
+- Explicit `ssh://alias` endpoints use one OpenSSH channel for remote Rex socket
+  discovery and WebSocket traffic. See [SSH setup](../../README.md#over-ssh).
+
 - Raw RPC calls use the supervised, persistent connection, preserving client
   identity, scripts, action registration, and reply routing.
 - Successful client label/script/keymap setup is replayed on reconnect. Scripts

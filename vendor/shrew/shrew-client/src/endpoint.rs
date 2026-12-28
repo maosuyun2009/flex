@@ -17,6 +17,8 @@ pub(crate) type Ws = WebSocketStream<MaybeTlsStream<Box<dyn Io>>>;
 pub enum Endpoint {
     /// A local server's Unix socket.
     Unix(PathBuf),
+    /// A Unix socket reached via the system OpenSSH client.
+    Ssh(String),
     /// `http://host:port`, `https://name.tailnet.ts.net`, or the ws/wss forms.
     Url(Url),
 }
@@ -27,6 +29,13 @@ impl Endpoint {
         let s = input.trim();
         if s.is_empty() {
             return Err(ClientError::BadEndpoint("empty".into()));
+        }
+        if let Some(alias) = s.strip_prefix("ssh://") {
+            return if crate::ssh::valid_alias(alias) {
+                Ok(Self::Ssh(alias.to_owned()))
+            } else {
+                Err(ClientError::BadEndpoint("Use ssh:// followed by an OpenSSH alias".into()))
+            };
         }
         if let Some(path) = s.strip_prefix("unix://") {
             let decoded = percent_decode(path);
@@ -51,10 +60,22 @@ impl Endpoint {
         }
     }
 
+    pub(crate) fn handshake_budget(&self, base: std::time::Duration) -> std::time::Duration {
+        match self {
+            Self::Ssh(_) => base.saturating_add(crate::ssh::SETUP_TIMEOUT),
+            _ => base,
+        }
+    }
+
+    // Only explicit server entries may start an SSH process.
+    pub(crate) fn local_override(value: &str) -> Option<Self> {
+        Self::parse(value).ok().filter(|e| !matches!(e, Self::Ssh(_)))
+    }
+
     /// The local server's default socket on this machine, if there is one.
     pub fn local_default() -> Option<Self> {
         if let Ok(v) = std::env::var("REX_SERVER")
-            && let Ok(e) = Self::parse(&v) {
+            && let Some(e) = Self::local_override(&v) {
                 return Some(e);
             }
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -68,6 +89,7 @@ impl Endpoint {
 
     pub fn display(&self) -> String {
         match self {
+            Self::Ssh(host) => format!("ssh://{host}"),
             Self::Unix(p) => p.display().to_string(),
             Self::Url(u) => u.as_str().trim_end_matches('/').to_owned(),
         }
@@ -79,6 +101,7 @@ impl Endpoint {
 
     pub(crate) async fn websocket(&self, path: &str, subprotocol: &str) -> Result<Ws, ClientError> {
         let (url, io): (String, Box<dyn Io>) = match self {
+            Self::Ssh(host) => (format!("ws://localhost{path}"), crate::ssh::connect(host).await?),
             Self::Unix(p) => {
                 #[cfg(unix)]
                 {
@@ -154,10 +177,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssh_requires_an_explicit_scheme() {
+        for address in ["studio", "studio:7297", "studio.ts.net", "wss://studio.example"] {
+            assert!(matches!(Endpoint::parse(address), Ok(Endpoint::Url(_))));
+        }
+        assert!(matches!(Endpoint::parse("unix:///tmp/rex.sock"), Ok(Endpoint::Unix(_))));
+        assert!(matches!(Endpoint::parse("ssh://studio"), Ok(Endpoint::Ssh(_))));
+    }
+
+    #[test]
     fn parses_human_input() {
         let u = |s| match Endpoint::parse(s).unwrap() {
             Endpoint::Url(u) => u.to_string(),
-            Endpoint::Unix(p) => p.display().to_string(),
+            other => other.display(),
         };
         assert_eq!(u("100.64.0.2:7878"), "http://100.64.0.2:7878/");
         assert_eq!(u("nixos-server"), "http://nixos-server:7878/");

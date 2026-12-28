@@ -360,7 +360,7 @@ impl Shrew {
         };
         self.forget_state();
         if let Some(e) = removed {
-            let _ = e.stop.send(true);
+            e.stop.send_replace(true);
         }
         let mut st = self.inner.store.lock();
         let all = st.profiles().iter().filter(|p| p.id != server_id).cloned().collect();
@@ -664,7 +664,7 @@ impl Shrew {
 impl Drop for Shrew {
     fn drop(&mut self) {
         for e in self.inner.servers.read().iter() {
-            let _ = e.stop.send(true);
+            e.stop.send_replace(true);
             if let Some(c) = e.connection() {
                 c.close();
             }
@@ -685,6 +685,7 @@ pub struct PaletteAction {
 fn default_name(ep: &Endpoint) -> String {
     match ep {
         Endpoint::Unix(_) => "This computer".into(),
+        Endpoint::Ssh(host) => host.clone(),
         Endpoint::Url(u) => {
             let h = u.host_str().unwrap_or("server");
             if h.parse::<std::net::IpAddr>().is_ok() { h.to_owned() } else { h.split('.').next().unwrap_or(h).to_owned() }
@@ -700,6 +701,20 @@ mod integration_tests {
     impl Listener for Quiet {
         fn state_changed(&self) {}
         fn notify(&self, _: Notification) {}
+    }
+
+    #[test]
+    fn removing_server_cancels_pending_handshake() {
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        let shrew = Shrew::new(Config::default(), Arc::new(Quiet));
+        shrew.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let id = shrew.add_server("", &listener.local_addr().unwrap().to_string()).unwrap();
+            let (mut peer, _) = timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+            shrew.remove_server(&id);
+            let mut request = Vec::new();
+            timeout(Duration::from_secs(1), peer.read_to_end(&mut request)).await.unwrap().unwrap();
+        });
     }
 
     #[test]

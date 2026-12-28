@@ -91,10 +91,28 @@ flex                         # attaches to a local Rex server if one runs
 
 The server list is saved under `%APPDATA%\flex`.
 
+### Over SSH
+
+To use an existing Rex server on a Unix host, enter `ssh://studio` in **Add server** or run `flex ssh://studio`. This uses Rex sessions and layouts over SSH. No additional Rex network listener is needed.
+
+1. Install the OpenSSH client on Windows and make sure `ssh` is on PATH.
+2. Set up an SSH alias such as `studio` in `~/.ssh/config`. Set the user, port and identity there. Use a simple alias starting with a letter or digit and containing only ASCII letters, digits, dots, underscores or hyphens.
+3. Verify the host key independently and configure noninteractive authentication. The Unix host needs a running Rex server with a primary Unix socket. Its noninteractive shell must find `sh`, `rex` and `nc` with Unix socket support (`-U`) on PATH.
+
+Check the connection before launching Flex:
+
+```powershell
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o 'IgnoreUnknown=StdinNull,RemoteCommand' -o StdinNull=no -o RemoteCommand=none studio 'command -v nc && rex --autostart=false api call server.status'
+flex ssh://studio
+```
+
+Each WebSocket starts one OpenSSH process with strict host key checking, batch authentication and forwarding disabled. Flex overrides the alias settings for `RemoteCommand` and `StdinNull` so the channel can run the transport and read its input. The remote Rex CLI reports the default server's primary socket, then `nc -U` carries the WebSocket stream over the same SSH connection. Closing the stream stops the process. Flex ignores SSH addresses in `REX_SERVER` during local server detection.
+
+For an optional live check, run `./tests/rex_ssh.ps1 -RexHost studio` from the repository root in PowerShell. The test also needs a local Rex CLI. It creates a disposable session, verifies terminal output, input and reattachment, then removes the session.
+
 ### The server side
 
-A Rex server listens only on local Unix sockets by default, and it has no
-password auth yet — it trusts the network. Pick one:
+For direct network connections, choose a listener below. Rex defaults to local Unix sockets and trusts the network for plain connections.
 
 ```sh
 # Recommended: the server joins your tailnet, so Rex knows who is calling.

@@ -286,6 +286,7 @@ impl ServerEntry {
             .ok()
             .map(|e| match e {
                 Endpoint::Unix(_) => "This computer".to_owned(),
+                Endpoint::Ssh(host) => host,
                 Endpoint::Url(u) => u.host_str().unwrap_or("server").to_owned(),
             })
             .unwrap_or_else(|| p.address.clone());
@@ -354,7 +355,12 @@ impl ServerEntry {
             let mut opts = sink.client_options();
             opts.reconnect_token = token.take();
             let started = Instant::now();
-            match Connection::connect(&endpoint, opts).await {
+            let attempt = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                result = Connection::connect(&endpoint, opts) => result,
+            };
+            match attempt {
                 Ok((conn, events)) => {
                     token = conn.reconnect_token().map(str::to_owned);
                     let rtt = started.elapsed().as_millis().min(60_000) as u32;
@@ -430,7 +436,14 @@ impl ServerEntry {
                 }
             }
         });
-        let boot = match conn.bootstrap(Some(&[]), None).await {
+        let bootstrap = tokio::select! {
+            _ = stop.changed() => {
+                conn.close();
+                return Served::Stopped;
+            }
+            result = conn.bootstrap(Some(&[]), None) => result,
+        };
+        let boot = match bootstrap {
             Ok(b) => b,
             Err(e) => {
                 conn.close();

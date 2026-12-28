@@ -81,7 +81,7 @@ impl std::fmt::Debug for Connection {
 impl Connection {
     pub async fn connect(endpoint: &Endpoint, opts: ConnectOptions) -> Result<(Self, mpsc::UnboundedReceiver<ConnEvent>), ClientError> {
         let fut = Self::connect_inner(endpoint, opts.clone());
-        tokio::time::timeout(opts.timeout, fut).await.map_err(|_| ClientError::Timeout)?
+        tokio::time::timeout(endpoint.handshake_budget(opts.timeout), fut).await.map_err(|_| ClientError::Timeout)?
     }
 
     async fn connect_inner(endpoint: &Endpoint, opts: ConnectOptions) -> Result<(Self, mpsc::UnboundedReceiver<ConnEvent>), ClientError> {

@@ -7858,7 +7858,7 @@ fn empty_state(server: Option<(&Connectivity, &str)>) -> EmptyState {
     let Some((connectivity, name)) = server else {
         return EmptyState {
             title: "No servers yet".into(),
-            detail: "Add a Rex server by address, e.g. my-box:7297.".into(),
+            detail: "Add a Rex server by address, e.g. my-box:7297 or ssh://my-box.".into(),
             action: Some(EmptyAction::AddServer),
         };
     };
